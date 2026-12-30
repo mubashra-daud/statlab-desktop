@@ -230,7 +230,8 @@ export function DataGridView({
                 </div>
               ) : (
                 <div className="text-[10px] font-mono text-slate-400 tabular-nums">
-                  {col.uniqueCount.toLocaleString()} unique
+                  {col.uniqueCount.toLocaleString()}
+                  {col.uniqueCapped ? "+" : ""} unique
                 </div>
               )}
             </div>

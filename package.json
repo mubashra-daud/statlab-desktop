@@ -1,7 +1,12 @@
 {
   "name": "statlab-desktop",
-  "version": "1.0.0",
+  "version": "1.1.0",
+  "license": "MIT",
   "description": "Desktop Statistics Application — comprehensive statistical analysis and visualization software powered by 100% R backend processing precision, Next.js, Vite, and Electron.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mubashra-daud/statlab-desktop.git"
+  },
   "private": true,
   "main": "dist-electron/main.cjs",
   "scripts": {
@@ -14,10 +19,10 @@
     "build": "npm run build:next && npm run build:electron",
     "start:electron": "cross-env NODE_ENV=production electron .",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
-    "package": "npm run build && electron-builder"
+    "package": "npm run build && npx --yes electron-builder"
   },
   "dependencies": {
-    "echarts": "^5.6.0",
+    "echarts": "^6.1.0",
     "lucide-react": "^0.469.0",
     "next": "^15.5.9",
     "react": "18.3.1",
@@ -30,7 +35,7 @@
     "autoprefixer": "^10.4.20",
     "concurrently": "^9.1.2",
     "cross-env": "^7.0.3",
-    "electron": "38.3.0",
+    "electron": "^38.8.6",
     "postcss": "^8.4.49",
     "tailwindcss": "^3.4.17",
     "typescript": "^5.7.3",
@@ -46,7 +51,7 @@
     "files": [
       "dist-electron/**/*",
       "out/**/*",
-      "r-engine/**/*"
+      "!node_modules/**/*"
     ],
     "extraResources": [
       {

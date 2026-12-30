@@ -5,11 +5,13 @@ export interface ColumnMeta {
   type: ColumnType;
   missingCount: number;
   uniqueCount: number;
+  uniqueCapped?: boolean;
   min?: number;
   max?: number;
   mean?: number;
   sd?: number;
   sampleValues: string[];
+  levels?: string[];
 }
 
 export type DataRow = Record<string, string | number | null>;
@@ -119,7 +121,6 @@ export interface StatLabAPI {
   setCustomRPath: (rscriptPath: string | null) => Promise<RStatus>;
   browseRExecutable: () => Promise<string | null>;
   openCsvDialog: () => Promise<DatasetSummary | null>;
-  loadCsvPath: (filePath: string) => Promise<DatasetSummary>;
   loadSampleDataset: (id: SampleDatasetId) => Promise<DatasetSummary>;
   getRowsPage: (req: RowsPageRequest) => Promise<RowsPageResponse>;
   getPlotData: (req: PlotDataRequest) => Promise<PlotDataResponse>;

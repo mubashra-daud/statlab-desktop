@@ -13,7 +13,6 @@ const api: StatLabAPI = {
     ipcRenderer.invoke("r:setCustomPath", rscriptPath),
   browseRExecutable: () => ipcRenderer.invoke("r:browseExecutable"),
   openCsvDialog: () => ipcRenderer.invoke("dataset:openDialog"),
-  loadCsvPath: (filePath: string) => ipcRenderer.invoke("dataset:loadPath", filePath),
   loadSampleDataset: (id: SampleDatasetId) =>
     ipcRenderer.invoke("dataset:loadSample", id),
   getRowsPage: (req: RowsPageRequest) => ipcRenderer.invoke("dataset:getRowsPage", req),

@@ -43,7 +43,7 @@ export function StatisticalTestsView({
   );
   const groupCols = useMemo(
     () =>
-      dataset?.columns.filter((c) => c.type !== "numeric" || c.uniqueCount <= 12) ?? [],
+      dataset?.columns.filter((c) => c.type !== "numeric" || c.uniqueCount <= 50) ?? [],
     [dataset]
   );
 
@@ -72,7 +72,7 @@ export function StatisticalTestsView({
 
   const activeGroupSamples = useMemo(() => {
     const meta = dataset?.columns.find((c) => c.name === groupCol);
-    return meta?.sampleValues ?? [];
+    return meta?.levels ?? meta?.sampleValues ?? [];
   }, [dataset, groupCol]);
 
   useEffect(() => {
@@ -993,11 +993,11 @@ function TestResultsRenderer({
           sub={`p = ${fmtPValue(data.shapiro?.pValue)}`}
         />
         <KpiCard
-          label="Kolmogorov-Smirnov D"
-          value={fmtFixed(data.ks?.statistic, 4)}
-          badge={sigStars(data.ks?.pValue)}
-          badgeClass={sigBadgeClass(data.ks?.pValue)}
-          sub={`p = ${fmtPValue(data.ks?.pValue)}`}
+          label="Anderson-Darling A²"
+          value={fmtFixed(data.andersonDarling?.statistic, 4)}
+          badge={sigStars(data.andersonDarling?.pValue)}
+          badgeClass={sigBadgeClass(data.andersonDarling?.pValue)}
+          sub={`p = ${fmtPValue(data.andersonDarling?.pValue)} (Stephens)`}
         />
         <KpiCard label="Skewness (G1)" value={fmtFixed(data.skewness, 4)} sub="Normal = 0.0000" />
         <KpiCard label="Excess Kurtosis (G2)" value={fmtFixed(data.kurtosis, 4)} sub="Normal = 0.0000" />

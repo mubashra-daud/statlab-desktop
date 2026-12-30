@@ -87,6 +87,12 @@ export function RConsoleView({
             <Terminal className="w-4 h-4 text-sky-400" />
             Native R Script Console
           </span>
+          <span
+            title="Custom R code runs directly in your local Rscript process with your OS user permissions."
+            className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-[10px] font-mono text-amber-300"
+          >
+            Local R Privileges
+          </span>
           {SNIPPETS.map((s) => (
             <button
               key={s.label}

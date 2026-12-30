@@ -6,7 +6,7 @@ import { Activity, Grid3X3, Play, ScatterChart } from "lucide-react";
 import type { DatasetSummary, PlotDataResponse, RAnalysisResponse } from "@shared/types";
 import { EChartPanel } from "./EChartPanel";
 import { RScriptDrawer } from "./RScriptDrawer";
-import { CHART_PALETTE, fmtFixed, fmtPValue } from "@/lib/formatters";
+import { CHART_PALETTE, escapeHtml, fmtFixed, fmtPValue } from "@/lib/formatters";
 
 interface VisualExplorerViewProps {
   dataset: DatasetSummary | null;
@@ -205,11 +205,15 @@ export function VisualExplorerView({
   const heatmapOption = useMemo<echarts.EChartsOption>(() => {
     const d = corResp?.data;
     if (!d) return {};
-    const cells: Array<[number, number, number]> = [];
+    const cells: Array<[number, number, number | "-"]> = [];
     for (let i = 0; i < d.columns.length; i++) {
       for (let j = 0; j < d.columns.length; j++) {
         const val = d.matrix[i]?.[j];
-        cells.push([j, i, typeof val === "number" ? Number(val.toFixed(3)) : 0]);
+        cells.push([
+          j,
+          i,
+          typeof val === "number" && Number.isFinite(val) ? Number(val.toFixed(3)) : "-",
+        ]);
       }
     }
     return {
@@ -218,13 +222,17 @@ export function VisualExplorerView({
         backgroundColor: "#0F172A",
         borderColor: "#334155",
         formatter: (params: unknown) => {
-          const p = params as { data: [number, number, number] };
+          const p = params as { data: [number, number, number | "-"] };
           const [j, i, r] = p.data;
           const pv = d.pValues[i]?.[j];
           const n = d.sampleSizes[i]?.[j];
+          const colA = escapeHtml(d.columns[i]);
+          const colB = escapeHtml(d.columns[j]);
+          const method = escapeHtml(d.method);
+          const rText = typeof r === "number" ? fmtFixed(r, 4) : "NA (undefined)";
           return `<div style="font-size:11px;line-height:1.5">
-            <b>${d.columns[i]}</b> × <b>${d.columns[j]}</b><br/>
-            r (${d.method}) = <b>${fmtFixed(r, 4)}</b><br/>
+            <b>${colA}</b> × <b>${colB}</b><br/>
+            r (${method}) = <b>${rText}</b><br/>
             p-value = <b>${fmtPValue(pv)}</b><br/>
             n = ${n?.toLocaleString() ?? "—"}
           </div>`;
@@ -262,8 +270,8 @@ export function VisualExplorerView({
             color: "#F8FAFC",
             fontSize: 10,
             formatter: (params: unknown) => {
-              const p = params as { data: [number, number, number] };
-              return p.data[2].toFixed(2);
+              const p = params as { data: [number, number, number | "-"] };
+              return typeof p.data[2] === "number" ? p.data[2].toFixed(2) : "—";
             },
           },
           emphasis: {

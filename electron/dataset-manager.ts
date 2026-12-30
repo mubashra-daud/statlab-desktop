@@ -13,11 +13,21 @@ import type {
   SampleDatasetId,
 } from "../src/shared/types";
 
+interface CachedQuery {
+  search: string;
+  sortCol: string;
+  sortDir: "asc" | "desc";
+  indices: number[];
+}
+
 interface CachedDataset {
   summary: DatasetSummary;
   headers: string[];
   columnsData: Record<string, Array<string | number | null>>;
   rowCount: number;
+  mtimeMs: number;
+  fileSizeBytes: number;
+  lastQuery?: CachedQuery;
 }
 
 // Deterministic PRNG (Mulberry32) for reproducible built-in datasets
@@ -40,34 +50,76 @@ function randNormal(rng: () => number): number {
   return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
 }
 
-function parseDelimitedLine(line: string, delimiter: string): string[] {
-  const fields: string[] = [];
-  let current = "";
+/**
+ * RFC 4180 compliant delimited text parser that properly preserves
+ * embedded newlines and escaped quotes ("") inside quoted fields.
+ */
+function detectDelimiter(content: string): string {
+  let commas = 0;
+  let tabs = 0;
   let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes) {
+      if (ch === "\n" || ch === "\r") break;
+      if (ch === ",") commas++;
+      else if (ch === "\t") tabs++;
+    }
+  }
+  return tabs > commas ? "\t" : ",";
+}
+
+export function parseDelimitedRecords(content: string): string[][] {
+  const clean = content.startsWith("\uFEFF") ? content.slice(1) : content;
+  const delimiter = detectDelimiter(clean);
+  const records: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+  const n = clean.length;
+
+  for (let i = 0; i < n; i++) {
+    const ch = clean[i];
     if (inQuotes) {
       if (ch === '"') {
-        if (i + 1 < line.length && line[i + 1] === '"') {
-          current += '"';
+        if (i + 1 < n && clean[i + 1] === '"') {
+          field += '"';
           i++;
         } else {
           inQuotes = false;
         }
       } else {
-        current += ch;
+        field += ch;
       }
     } else if (ch === '"') {
       inQuotes = true;
     } else if (ch === delimiter) {
-      fields.push(current.trim());
-      current = "";
+      row.push(field.trim());
+      field = "";
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && i + 1 < n && clean[i + 1] === "\n") {
+        i++;
+      }
+      row.push(field.trim());
+      field = "";
+      if (row.length > 1 || (row.length === 1 && row[0] !== "")) {
+        records.push(row);
+      }
+      row = [];
     } else {
-      current += ch;
+      field += ch;
     }
   }
-  fields.push(current.trim());
-  return fields;
+
+  if (field !== "" || row.length > 0) {
+    row.push(field.trim());
+    if (row.length > 1 || (row.length === 1 && row[0] !== "")) {
+      records.push(row);
+    }
+  }
+  return records;
 }
 
 export class DatasetManager {
@@ -79,26 +131,27 @@ export class DatasetManager {
     fs.mkdirSync(this.samplesDir, { recursive: true });
   }
 
-  public loadCsv(filePath: string): DatasetSummary {
-    const stat = fs.statSync(filePath);
-    const content = fs.readFileSync(filePath, "utf-8");
-    const rawLines = content.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    if (rawLines.length < 2) {
+  public async loadCsv(filePath: string): Promise<DatasetSummary> {
+    const stat = await fs.promises.stat(filePath);
+    const content = await fs.promises.readFile(filePath, "utf-8");
+    const records = parseDelimitedRecords(content);
+    if (records.length < 2) {
       throw new Error("CSV file must contain a header row and at least one data row.");
     }
 
-    const headerLine = rawLines[0].replace(/^\uFEFF/, "");
-    const delimiter =
-      headerLine.split("\t").length > headerLine.split(",").length ? "\t" : ",";
-    const headers = parseDelimitedLine(headerLine, delimiter).map((h, i) =>
-      h ? h : `Column_${i + 1}`
-    );
+    const seenHeaders = new Map<string, number>();
+    const headers = records[0].map((h, i) => {
+      const base = h ? h : `Column_${i + 1}`;
+      const count = seenHeaders.get(base) ?? 0;
+      seenHeaders.set(base, count + 1);
+      return count === 0 ? base : `${base}_${count + 1}`;
+    });
 
-    const rowCount = rawLines.length - 1;
+    const rowCount = records.length - 1;
     const rawCols: string[][] = headers.map(() => new Array<string>(rowCount));
 
     for (let r = 0; r < rowCount; r++) {
-      const cells = parseDelimitedLine(rawLines[r + 1], delimiter);
+      const cells = records[r + 1];
       for (let c = 0; c < headers.length; c++) {
         rawCols[c][r] = c < cells.length ? cells[c] : "";
       }
@@ -115,6 +168,7 @@ export class DatasetManager {
       let nonEmptyCount = 0;
       let boolValid = 0;
       const uniqueSet = new Set<string>();
+      let uniqueCapped = false;
       const samples: string[] = [];
 
       for (let r = 0; r < rowCount; r++) {
@@ -124,7 +178,11 @@ export class DatasetManager {
           continue;
         }
         nonEmptyCount++;
-        if (uniqueSet.size < 2000) uniqueSet.add(v);
+        if (uniqueSet.size < 2000) {
+          uniqueSet.add(v);
+        } else if (!uniqueSet.has(v)) {
+          uniqueCapped = true;
+        }
         if (samples.length < 5 && !samples.includes(v)) samples.push(v);
 
         const lower = v.toLowerCase();
@@ -196,22 +254,29 @@ export class DatasetManager {
         }
       }
 
+      const levels =
+        !uniqueCapped && uniqueSet.size <= 50
+          ? Array.from(uniqueSet).sort((a, b) => a.localeCompare(b))
+          : undefined;
+
       columnsData[name] = typedArr;
       columnsMeta.push({
         name,
         type: colType,
         missingCount,
         uniqueCount: uniqueSet.size,
+        uniqueCapped,
         min: colType === "numeric" && count > 0 ? min : undefined,
         max: colType === "numeric" && count > 0 ? max : undefined,
         mean,
         sd,
         sampleValues: samples,
+        levels,
       });
     }
 
     const summary: DatasetSummary = {
-      id: crypto.createHash("md5").update(filePath).digest("hex").slice(0, 12),
+      id: crypto.createHash("sha256").update(filePath).digest("hex").slice(0, 12),
       name: path.basename(filePath),
       filePath,
       rowCount,
@@ -232,58 +297,83 @@ export class DatasetManager {
       headers,
       columnsData,
       rowCount,
+      mtimeMs: stat.mtimeMs,
+      fileSizeBytes: stat.size,
     });
 
     return summary;
   }
 
-  private getOrLoad(filePath: string): CachedDataset {
+  private async getOrLoad(filePath: string): Promise<CachedDataset> {
     const existing = this.cache.get(filePath);
-    if (existing) return existing;
-    this.loadCsv(filePath);
+    if (existing) {
+      try {
+        const st = await fs.promises.stat(filePath);
+        if (st.mtimeMs === existing.mtimeMs && st.size === existing.fileSizeBytes) {
+          return existing;
+        }
+      } catch {
+        // file removed or inaccessible -> reload will throw clear error
+      }
+    }
+    await this.loadCsv(filePath);
     return this.cache.get(filePath)!;
   }
 
-  public getRowsPage(req: RowsPageRequest): RowsPageResponse {
-    const ds = this.getOrLoad(req.filePath);
+  public async getRowsPage(req: RowsPageRequest): Promise<RowsPageResponse> {
+    const ds = await this.getOrLoad(req.filePath);
     const { headers, columnsData, rowCount } = ds;
     const search = req.search ? req.search.trim().toLowerCase() : "";
+    const sortCol = req.sortCol && columnsData[req.sortCol] ? req.sortCol : "";
+    const sortDir = req.sortDir === "desc" ? "desc" : "asc";
 
-    let indices: number[] = [];
-    if (!search) {
-      indices = new Array<number>(rowCount);
-      for (let i = 0; i < rowCount; i++) indices[i] = i;
+    let indices: number[];
+    if (
+      ds.lastQuery &&
+      ds.lastQuery.search === search &&
+      ds.lastQuery.sortCol === sortCol &&
+      ds.lastQuery.sortDir === sortDir
+    ) {
+      indices = ds.lastQuery.indices;
     } else {
-      for (let i = 0; i < rowCount; i++) {
-        for (let c = 0; c < headers.length; c++) {
-          const v = columnsData[headers[c]][i];
-          if (v !== null && String(v).toLowerCase().includes(search)) {
-            indices.push(i);
-            break;
+      if (!search) {
+        indices = new Array<number>(rowCount);
+        for (let i = 0; i < rowCount; i++) indices[i] = i;
+      } else {
+        indices = [];
+        for (let i = 0; i < rowCount; i++) {
+          for (let c = 0; c < headers.length; c++) {
+            const v = columnsData[headers[c]][i];
+            if (v !== null && String(v).toLowerCase().includes(search)) {
+              indices.push(i);
+              break;
+            }
           }
         }
       }
-    }
 
-    if (req.sortCol && columnsData[req.sortCol]) {
-      const colArr = columnsData[req.sortCol];
-      const dir = req.sortDir === "desc" ? -1 : 1;
-      indices.sort((a, b) => {
-        const va = colArr[a];
-        const vb = colArr[b];
-        if (va === null && vb === null) return 0;
-        if (va === null) return 1;
-        if (vb === null) return -1;
-        if (typeof va === "number" && typeof vb === "number") {
-          return (va - vb) * dir;
-        }
-        return String(va).localeCompare(String(vb)) * dir;
-      });
+      if (sortCol) {
+        const colArr = columnsData[sortCol];
+        const dir = sortDir === "desc" ? -1 : 1;
+        indices.sort((a, b) => {
+          const va = colArr[a];
+          const vb = colArr[b];
+          if (va === null && vb === null) return 0;
+          if (va === null) return 1;
+          if (vb === null) return -1;
+          if (typeof va === "number" && typeof vb === "number") {
+            return (va - vb) * dir;
+          }
+          return String(va).localeCompare(String(vb)) * dir;
+        });
+      }
+
+      ds.lastQuery = { search, sortCol, sortDir, indices };
     }
 
     const totalFiltered = indices.length;
     const start = Math.max(0, req.offset);
-    const end = Math.min(totalFiltered, start + Math.max(1, req.limit));
+    const end = Math.min(totalFiltered, start + Math.max(1, Math.min(1000, req.limit)));
     const rows: DataRow[] = [];
 
     for (let idx = start; idx < end; idx++) {
@@ -303,14 +393,14 @@ export class DatasetManager {
     };
   }
 
-  public getPlotData(req: PlotDataRequest): PlotDataResponse {
-    const ds = this.getOrLoad(req.filePath);
+  public async getPlotData(req: PlotDataRequest): Promise<PlotDataResponse> {
+    const ds = await this.getOrLoad(req.filePath);
     const xArr = ds.columnsData[req.xCol];
     if (!xArr) throw new Error(`Column '${req.xCol}' not found.`);
     const yArr = req.yCol ? ds.columnsData[req.yCol] : undefined;
     const gArr = req.groupCol ? ds.columnsData[req.groupCol] : undefined;
 
-    const maxPoints = req.maxPoints ?? 50000;
+    const maxPoints = Math.max(100, Math.min(200000, req.maxPoints ?? 50000));
     const validIdx: number[] = [];
 
     for (let i = 0; i < ds.rowCount; i++) {
@@ -361,21 +451,21 @@ export class DatasetManager {
     };
   }
 
-  public generateSampleDataset(id: SampleDatasetId): DatasetSummary {
+  public async generateSampleDataset(id: SampleDatasetId): Promise<DatasetSummary> {
     const filePath = path.join(this.samplesDir, `${id}.csv`);
     if (!fs.existsSync(filePath)) {
       if (id === "clinical_trial") {
-        this.writeClinicalTrialCsv(filePath);
+        await this.writeClinicalTrialCsv(filePath);
       } else if (id === "market_telemetry") {
-        this.writeMarketTelemetryCsv(filePath);
+        await this.writeMarketTelemetryCsv(filePath);
       } else {
-        this.writeEcologicalCsv(filePath);
+        await this.writeEcologicalCsv(filePath);
       }
     }
     return this.loadCsv(filePath);
   }
 
-  private writeClinicalTrialCsv(filePath: string): void {
+  private async writeClinicalTrialCsv(filePath: string): Promise<void> {
     const rng = mulberry32(202601);
     const arms = ["Placebo", "Dose_10mg", "Dose_25mg"];
     const sites = ["Boston", "Zurich", "Toronto", "Munich"];
@@ -405,10 +495,10 @@ export class DatasetManager {
         `PT${String(i).padStart(4, "0")},${arm},${site},${age},${bmi},${baseline},${followup},${reduction},${crp},${adherence},${responder}`
       );
     }
-    fs.writeFileSync(filePath, lines.join("\n"), "utf-8");
+    await fs.promises.writeFile(filePath, lines.join("\n"), "utf-8");
   }
 
-  private writeMarketTelemetryCsv(filePath: string): void {
+  private async writeMarketTelemetryCsv(filePath: string): Promise<void> {
     const rng = mulberry32(990042);
     const sectors = ["Technology", "Healthcare", "Energy", "Financials", "Industrials"];
     const regimes = ["LowVol", "Normal", "Stress"];
@@ -451,10 +541,10 @@ export class DatasetManager {
         `${i},${sector},${regime},${logVol},${vol},${momentum},${spread},${imbalance},${alpha},${ret},${outperformed}`
       );
     }
-    fs.writeFileSync(filePath, lines.join("\n"), "utf-8");
+    await fs.promises.writeFile(filePath, lines.join("\n"), "utf-8");
   }
 
-  private writeEcologicalCsv(filePath: string): void {
+  private async writeEcologicalCsv(filePath: string): Promise<void> {
     const rng = mulberry32(44112);
     const specs = [
       { name: "Adelie", island: "Torgersen", bl: 38.8, bd: 18.3, fl: 190, bm: 3700 },
@@ -477,6 +567,6 @@ export class DatasetManager {
         `EC${String(i).padStart(4, "0")},${sp.name},${sp.island},${sex},${bl},${bd},${fl},${bm},${mr}`
       );
     }
-    fs.writeFileSync(filePath, lines.join("\n"), "utf-8");
+    await fs.promises.writeFile(filePath, lines.join("\n"), "utf-8");
   }
 }

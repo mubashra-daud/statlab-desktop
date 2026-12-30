@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, net, protocol } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, net, protocol, session } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -12,7 +12,12 @@ import type {
 } from "../src/shared/types";
 
 const isDev = process.env.NODE_ENV === "development";
-const DEV_URL = "http://localhost:3456";
+const DEV_URL = process.env.STATLAB_DEV_URL || "http://localhost:3456";
+const ALLOWED_SAMPLE_IDS = new Set<SampleDatasetId>([
+  "clinical_trial",
+  "market_telemetry",
+  "ecological_morphometrics",
+]);
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -30,6 +35,28 @@ let mainWindow: BrowserWindow | null = null;
 let rBridge: RBridge;
 let datasetManager: DatasetManager;
 
+// Strict allowlist of dataset paths explicitly authorized via OS Open Dialog or built-in sample loader
+const authorizedDatasetPaths = new Set<string>();
+
+function authorizeDatasetPath(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  authorizedDatasetPaths.add(resolved);
+  return resolved;
+}
+
+function assertAuthorizedDatasetPath(filePath: string): string {
+  if (typeof filePath !== "string" || !filePath.trim() || filePath.includes("\0")) {
+    throw new Error("Invalid dataset path.");
+  }
+  const resolved = path.resolve(filePath);
+  if (!authorizedDatasetPaths.has(resolved)) {
+    throw new Error(
+      "Access denied: dataset path was not authorized through the file picker or built-in dataset loader."
+    );
+  }
+  return resolved;
+}
+
 function resolveEngineDir(): string {
   if (app.isPackaged) {
     return path.join(process.resourcesPath, "r-engine");
@@ -38,26 +65,89 @@ function resolveEngineDir(): string {
 }
 
 function resolveOutDir(): string {
-  return path.join(app.getAppPath(), "out");
+  return path.resolve(path.join(app.getAppPath(), "out"));
 }
 
 function registerStaticProtocol(): void {
   const outDir = resolveOutDir();
+  const outPrefix = outDir.endsWith(path.sep) ? outDir : `${outDir}${path.sep}`;
+
   protocol.handle("app", (request) => {
-    const reqUrl = new URL(request.url);
-    let relPath = decodeURIComponent(reqUrl.pathname);
-    if (relPath === "/" || relPath === "") {
-      relPath = "/index.html";
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(request.url);
+    } catch {
+      return new Response("Bad Request", { status: 400 });
     }
-    let filePath = path.join(outDir, relPath);
-    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-      const htmlCandidate = path.join(filePath, "index.html");
-      filePath = fs.existsSync(htmlCandidate)
-        ? htmlCandidate
-        : path.join(outDir, "index.html");
+    if (reqUrl.hostname !== "statlab") {
+      return new Response("Forbidden", { status: 403 });
     }
-    return net.fetch(pathToFileURL(filePath).toString());
+
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(reqUrl.pathname);
+    } catch {
+      return new Response("Bad Request", { status: 400 });
+    }
+
+    if (decodedPath.includes("\0")) {
+      return new Response("Forbidden", { status: 403 });
+    }
+
+    const relPath =
+      decodedPath === "/" || decodedPath === "" ? "/index.html" : decodedPath;
+    // Strip leading slashes and resolve strictly inside outDir
+    let candidate = path.resolve(outDir, relPath.replace(/^[/\\]+/, ""));
+
+    if (candidate !== outDir && !candidate.startsWith(outPrefix)) {
+      return new Response("Forbidden", { status: 403 });
+    }
+
+    if (!fs.existsSync(candidate) || fs.statSync(candidate).isDirectory()) {
+      const htmlCandidate = path.resolve(candidate, "index.html");
+      if (htmlCandidate.startsWith(outPrefix) && fs.existsSync(htmlCandidate)) {
+        candidate = htmlCandidate;
+      } else {
+        candidate = path.join(outDir, "index.html");
+      }
+    }
+
+    if (!candidate.startsWith(outPrefix)) {
+      return new Response("Forbidden", { status: 403 });
+    }
+
+    return net.fetch(pathToFileURL(candidate).toString());
   });
+}
+
+function configureSecurityHeaders(): void {
+  // Deny all browser hardware/media permissions by default
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => {
+    callback(false);
+  });
+
+  if (!isDev) {
+    const csp = [
+      "default-src 'self' app:",
+      "script-src 'self' app: 'unsafe-inline'",
+      "style-src 'self' app: 'unsafe-inline'",
+      "img-src 'self' app: data: blob:",
+      "font-src 'self' app: data:",
+      "connect-src 'self' app:",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "frame-ancestors 'none'",
+    ].join("; ");
+
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      callback({
+        responseHeaders: {
+          ...details.responseHeaders,
+          "Content-Security-Policy": [csp],
+        },
+      });
+    });
+  }
 }
 
 function createMainWindow(): void {
@@ -73,8 +163,23 @@ function createMainWindow(): void {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
+      webSecurity: true,
     },
+  });
+
+  // Block popups and external navigations
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  const allowedOrigin = isDev ? new URL(DEV_URL).origin : "app://statlab";
+  mainWindow.webContents.on("will-navigate", (event, targetUrl) => {
+    try {
+      const parsed = new URL(targetUrl);
+      if (parsed.origin !== allowedOrigin) {
+        event.preventDefault();
+      }
+    } catch {
+      event.preventDefault();
+    }
   });
 
   if (isDev) {
@@ -90,12 +195,22 @@ function createMainWindow(): void {
 
 function registerIpcHandlers(): void {
   ipcMain.handle("r:getStatus", async () => {
-    return rBridge.detectR();
+    return rBridge.detectR(true);
   });
 
   ipcMain.handle("r:setCustomPath", async (_evt, rscriptPath: string | null) => {
-    rBridge.setCustomRPath(rscriptPath);
-    return rBridge.detectR();
+    try {
+      rBridge.setCustomRPath(rscriptPath);
+      return await rBridge.detectR(true);
+    } catch (err) {
+      return {
+        available: false,
+        rscriptPath,
+        version: null,
+        packages: { dataTable: false, jsonlite: false },
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   });
 
   ipcMain.handle("r:browseExecutable", async () => {
@@ -122,27 +237,37 @@ function registerIpcHandlers(): void {
       ],
     });
     if (res.canceled || res.filePaths.length === 0) return null;
-    return datasetManager.loadCsv(res.filePaths[0]);
-  });
-
-  ipcMain.handle("dataset:loadPath", async (_evt, filePath: string) => {
-    return datasetManager.loadCsv(filePath);
+    const authorized = authorizeDatasetPath(res.filePaths[0]);
+    return datasetManager.loadCsv(authorized);
   });
 
   ipcMain.handle("dataset:loadSample", async (_evt, id: SampleDatasetId) => {
-    return datasetManager.generateSampleDataset(id);
+    if (!ALLOWED_SAMPLE_IDS.has(id)) {
+      throw new Error(`Unknown sample dataset: '${String(id)}'`);
+    }
+    const summary = await datasetManager.generateSampleDataset(id);
+    authorizeDatasetPath(summary.filePath);
+    return summary;
   });
 
   ipcMain.handle("dataset:getRowsPage", async (_evt, req: RowsPageRequest) => {
-    return datasetManager.getRowsPage(req);
+    const authorized = assertAuthorizedDatasetPath(req.filePath);
+    return datasetManager.getRowsPage({ ...req, filePath: authorized });
   });
 
   ipcMain.handle("dataset:getPlotData", async (_evt, req: PlotDataRequest) => {
-    return datasetManager.getPlotData(req);
+    const authorized = assertAuthorizedDatasetPath(req.filePath);
+    return datasetManager.getPlotData({ ...req, filePath: authorized });
   });
 
   ipcMain.handle("r:runAnalysis", async (_evt, req: RAnalysisRequest) => {
-    return rBridge.runAnalysis(req);
+    let safePath = "";
+    if (req.filePath && req.filePath.trim()) {
+      safePath = assertAuthorizedDatasetPath(req.filePath);
+    } else if (req.analysis !== "custom_r") {
+      throw new Error("An active authorized dataset is required for this analysis.");
+    }
+    return rBridge.runAnalysis({ ...req, filePath: safePath });
   });
 
   ipcMain.handle(
@@ -155,13 +280,14 @@ function registerIpcHandlers(): void {
         filters?: Array<{ name: string; extensions: string[] }>;
       }
     ) => {
+      const safeDefaultName = path.basename(options.defaultName || "export.txt");
       const res = await dialog.showSaveDialog({
         title: "Export File",
-        defaultPath: options.defaultName,
+        defaultPath: safeDefaultName,
         filters: options.filters ?? [{ name: "All Files", extensions: ["*"] }],
       });
       if (res.canceled || !res.filePath) return null;
-      fs.writeFileSync(res.filePath, options.content, "utf-8");
+      await fs.promises.writeFile(res.filePath, String(options.content ?? ""), "utf-8");
       return res.filePath;
     }
   );
@@ -172,6 +298,7 @@ app.whenReady().then(() => {
   rBridge = new RBridge(userDataDir, resolveEngineDir());
   datasetManager = new DatasetManager(userDataDir);
 
+  configureSecurityHeaders();
   if (!isDev) {
     registerStaticProtocol();
   }

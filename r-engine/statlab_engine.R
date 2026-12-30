@@ -24,30 +24,70 @@ source(file.path(script_dir, "json_codec.R"))
 r_version_str <- paste0(R.version$major, ".", R.version$minor)
 collected_warnings <- character(0)
 
-# Fast dataset reader (data.table::fread if installed, base read.csv fallback)
+# Safe single-line R string literal for generated scripts (avoids 60-char deparse wrap)
+qstr <- function(s) {
+  paste(deparse(as.character(s), width.cutoff = 500L), collapse = "")
+}
+
+# Fast dataset reader with UTF-8 BOM stripping & CSV/TSV auto-detection
 load_dataset <- function(file_path) {
   if (requireNamespace("data.table", quietly = TRUE)) {
-    dt <- data.table::fread(file_path, data.table = FALSE, check.names = FALSE, na.strings = c("", "NA", "NaN", "null", "NULL"))
+    dt <- data.table::fread(
+      file_path,
+      data.table = FALSE,
+      check.names = FALSE,
+      encoding = "UTF-8",
+      na.strings = c("", "NA", "NaN", "null", "NULL")
+    )
+    if (ncol(dt) > 0L) {
+      names(dt)[1] <- sub("^\ufeff", "", names(dt)[1])
+    }
     return(dt)
   }
-  utils::read.csv(
+
+  # Detect UTF-8 BOM and delimiter from first line
+  con <- file(file_path, open = "rb")
+  raw_head <- readBin(con, what = "raw", n = 3L)
+  close(con)
+  has_bom <- length(raw_head) == 3L && identical(raw_head, as.raw(c(0xef, 0xbb, 0xbf)))
+  enc <- if (has_bom) "UTF-8-BOM" else "UTF-8"
+
+  first_line <- readLines(file_path, n = 1L, warn = FALSE, encoding = "UTF-8")
+  sep_char <- if (length(first_line) == 1L &&
+                  lengths(regmatches(first_line, gregexpr("\t", first_line, fixed = TRUE))) >
+                  lengths(regmatches(first_line, gregexpr(",", first_line, fixed = TRUE)))) {
+    "\t"
+  } else {
+    ","
+  }
+
+  df <- utils::read.delim(
     file_path,
+    sep = sep_char,
+    header = TRUE,
     check.names = FALSE,
     stringsAsFactors = FALSE,
+    fileEncoding = enc,
     na.strings = c("", "NA", "NaN", "null", "NULL")
   )
+  if (ncol(df) > 0L) {
+    names(df)[1] <- sub("^\ufeff", "", names(df)[1])
+  }
+  df
 }
 
 # Helper: safe numeric extraction
 get_numeric_col <- function(df, col_name) {
   if (!(col_name %in% names(df))) stop(sprintf("Column '%s' not found in dataset.", col_name))
-  v <- suppressWarnings(as.numeric(df[[col_name]]))
-  v
+  suppressWarnings(as.numeric(df[[col_name]]))
 }
 
 # Helper: backtick-quote column name for R formulas
 bt <- function(col_name) {
-  paste0("`", gsub("`", "", col_name, fixed = TRUE), "`")
+  if (grepl("`", col_name, fixed = TRUE)) {
+    stop(sprintf("Column name '%s' contains backtick characters unsupported in R formulas.", col_name))
+  }
+  paste0("`", col_name, "`")
 }
 
 # Helper: sample indices deterministically if vector exceeds max_n
@@ -56,21 +96,56 @@ sample_indices <- function(n, max_n = 12000L) {
   as.integer(round(seq(1, n, length.out = max_n)))
 }
 
+# Helper: Anderson-Darling normality test (Stephens 1986; valid with estimated mu, sigma)
+anderson_darling_norm <- function(x) {
+  x <- sort(x[is.finite(x)])
+  n <- length(x)
+  if (n < 8L) return(list(statistic = NA_real_, pValue = NA_real_, note = "Requires n >= 8"))
+  s <- stats::sd(x)
+  if (!is.finite(s) || s == 0) return(list(statistic = NA_real_, pValue = NA_real_, note = "Zero variance"))
+
+  z <- (x - mean(x)) / s
+  logp1 <- stats::pnorm(z, log.p = TRUE)
+  logp2 <- stats::pnorm(-rev(z), log.p = TRUE)
+  # Guard against -Inf in extreme tails (> 38 SD)
+  logp1[!is.finite(logp1)] <- -745
+  logp2[!is.finite(logp2)] <- -745
+  h <- (2 * seq_len(n) - 1) * (logp1 + logp2)
+  a2 <- -n - mean(h)
+  aa <- a2 * (1 + 0.75 / n + 2.25 / (n^2))
+
+  pval <- if (aa < 0.2) {
+    1 - exp(-13.436 + 101.14 * aa - 223.73 * aa^2)
+  } else if (aa < 0.34) {
+    1 - exp(-8.318 + 42.796 * aa - 59.938 * aa^2)
+  } else if (aa < 0.6) {
+    exp(0.9177 - 4.279 * aa - 1.38 * aa^2)
+  } else if (aa < 10) {
+    exp(1.2937 - 5.709 * aa + 0.0186 * aa^2)
+  } else {
+    3.7e-24
+  }
+  pval <- min(1, max(0, pval))
+  list(statistic = a2, adjustedStatistic = aa, pValue = pval, note = "Stephens (1986) composite normality test")
+}
+
 # Helper: 5-number boxplot stats + outliers (sampled)
 boxplot_summary <- function(x) {
   x <- x[is.finite(x)]
-  if (length(x) == 0) return(list(n = 0, stats = statlab_as_array(rep(NA_real_, 5)), mean = NA_real_, sd = NA_real_, outliers = statlab_as_array(numeric(0))))
+  if (length(x) == 0L) {
+    return(list(n = 0L, stats = statlab_as_array(rep(NA_real_, 5)), mean = NA_real_, sd = NA_real_, outliers = statlab_as_array(numeric(0))))
+  }
   bp <- grDevices::boxplot.stats(x)
   out_pts <- bp$out
-  if (length(out_pts) > 400) {
+  if (length(out_pts) > 400L) {
     out_pts <- out_pts[sample_indices(length(out_pts), 400L)]
   }
   list(
     n = length(x),
-    stats = statlab_as_array(as.numeric(bp$stats)), # min whisker, Q1, median, Q3, max whisker
+    stats = statlab_as_array(as.numeric(bp$stats)),
     mean = mean(x),
-    sd = if (length(x) > 1) stats::sd(x) else NA_real_,
-    se = if (length(x) > 1) stats::sd(x) / sqrt(length(x)) else NA_real_,
+    sd = if (length(x) > 1L) stats::sd(x) else NA_real_,
+    se = if (length(x) > 1L) stats::sd(x) / sqrt(length(x)) else NA_real_,
     iqr = stats::IQR(x),
     outliers = statlab_as_array(as.numeric(out_pts))
   )
@@ -79,7 +154,7 @@ boxplot_summary <- function(x) {
 # Helper: kernel density curve points
 density_curve <- function(x, n_pts = 128L) {
   x <- x[is.finite(x)]
-  if (length(x) < 3 || stats::sd(x) == 0) {
+  if (length(x) < 3L || stats::sd(x) == 0) {
     return(list(x = statlab_as_array(numeric(0)), y = statlab_as_array(numeric(0))))
   }
   d <- stats::density(x, n = n_pts)
@@ -89,7 +164,7 @@ density_curve <- function(x, n_pts = 128L) {
 # Helper: skewness (adjusted Fisher-Pearson G1) & excess kurtosis (G2)
 calc_moments <- function(x) {
   n <- length(x)
-  if (n < 4 || stats::sd(x) == 0) return(list(skewness = NA_real_, kurtosis = NA_real_))
+  if (n < 4L || stats::sd(x) == 0) return(list(skewness = NA_real_, kurtosis = NA_real_))
   m <- mean(x)
   s <- stats::sd(x)
   z <- (x - m) / s
@@ -103,12 +178,12 @@ calc_moments <- function(x) {
 # ==============================================================================
 run_descriptive <- function(df, params) {
   col <- as.character(params$column)
-  bins <- if (!is.null(params$bins)) as.integer(params$bins) else 30L
+  bins <- if (!is.null(params$bins)) max(5L, min(200L, as.integer(params$bins))) else 30L
   x_raw <- get_numeric_col(df, col)
   n_total <- length(x_raw)
   x <- x_raw[is.finite(x_raw)]
   n <- length(x)
-  if (n < 2) stop(sprintf("Column '%s' has fewer than 2 valid numeric observations.", col))
+  if (n < 2L) stop(sprintf("Column '%s' has fewer than 2 valid numeric observations.", col))
 
   m <- mean(x)
   s <- stats::sd(x)
@@ -120,25 +195,24 @@ run_descriptive <- function(df, params) {
   h <- graphics::hist(x, breaks = bins, plot = FALSE)
   dens <- density_curve(x, 128L)
 
-  # Normality test (Shapiro-Wilk up to 5000, KS otherwise)
   shapiro_res <- NULL
-  if (n >= 3 && n <= 5000 && s > 0) {
+  if (n >= 3L && n <= 5000L && s > 0) {
     sw <- stats::shapiro.test(x)
     shapiro_res <- list(statistic = unname(sw$statistic), pValue = sw$p.value, note = NULL)
-  } else if (n > 5000 && s > 0) {
+  } else if (n > 5000L && s > 0) {
     set.seed(42)
-    sw <- stats::shapiro.test(sample(x, 5000))
+    sw <- stats::shapiro.test(sample(x, 5000L))
     shapiro_res <- list(statistic = unname(sw$statistic), pValue = sw$p.value, note = "Computed on deterministic 5,000-row subsample (Shapiro-Wilk limit)")
   }
 
   r_script <- paste(
     sprintf("# Descriptive Statistics & Distribution Analysis for '%s'", col),
-    sprintf("x <- na.omit(as.numeric(df[[%s]]))", deparse(col)),
+    sprintf("x <- na.omit(as.numeric(df[[%s]]))", qstr(col)),
     "summary(x)",
     "c(n = length(x), mean = mean(x), sd = sd(x), var = var(x), median = median(x), IQR = IQR(x), mad = mad(x))",
     "quantile(x, probs = c(0, 0.05, 0.25, 0.5, 0.75, 0.95, 1.0))",
     sprintf("hist(x, breaks = %d, probability = TRUE); lines(density(x), col = 'steelblue', lwd = 2)", bins),
-    if (n <= 5000) "shapiro.test(x)" else "set.seed(42); shapiro.test(sample(x, 5000))",
+    if (n <= 5000L) "shapiro.test(x)" else "set.seed(42); shapiro.test(sample(x, 5000))",
     sep = "\n"
   )
 
@@ -190,27 +264,31 @@ run_ttest <- function(df, params) {
   alternative <- if (!is.null(params$alternative)) as.character(params$alternative) else "two.sided"
   alpha <- if (!is.null(params$alpha)) as.numeric(params$alpha) else 0.05
 
+  if (!(g_col %in% names(df))) stop(sprintf("Grouping column '%s' not found in dataset.", g_col))
+  if (group_a == group_b) stop("Group A and Group B must be distinct levels.")
+
   y <- get_numeric_col(df, y_col)
   g <- as.character(df[[g_col]])
-  xa <- y[g == group_a & is.finite(y)]
-  xb <- y[g == group_b & is.finite(y)]
-  if (length(xa) < 2 || length(xb) < 2) {
+  # Guard !is.na(g) so NA group labels never pollute xa/xb via R NA-indexing
+  xa <- y[!is.na(g) & g == group_a & is.finite(y)]
+  xb <- y[!is.na(g) & g == group_b & is.finite(y)]
+  if (length(xa) < 2L || length(xb) < 2L) {
     stop("Each selected group must contain at least 2 valid numeric observations.")
   }
 
   tt <- stats::t.test(xa, xb, var.equal = var_equal, alternative = alternative, conf.level = 1 - alpha)
   n1 <- length(xa); n2 <- length(xb)
   s_pooled <- sqrt(((n1 - 1) * stats::var(xa) + (n2 - 1) * stats::var(xb)) / (n1 + n2 - 2))
-  cohens_d <- if (s_pooled > 0) (mean(xa) - mean(xb)) / s_pooled else NA_real_
+  cohens_d <- if (is.finite(s_pooled) && s_pooled > 0) (mean(xa) - mean(xb)) / s_pooled else NA_real_
   hedges_g <- if (!is.na(cohens_d)) cohens_d * (1 - 3 / (4 * (n1 + n2) - 9)) else NA_real_
 
   r_script <- paste(
     sprintf("# %s Two-Sample t-test", if (var_equal) "Student's" else "Welch's"),
-    sprintf("sub_df <- df[df[[%s]] %%in%% c(%s, %s), ]", deparse(g_col), deparse(group_a), deparse(group_b)),
-    sprintf("x_a <- na.omit(as.numeric(sub_df[[%s]][sub_df[[%s]] == %s]))", deparse(y_col), deparse(g_col), deparse(group_a)),
-    sprintf("x_b <- na.omit(as.numeric(sub_df[[%s]][sub_df[[%s]] == %s]))", deparse(y_col), deparse(g_col), deparse(group_b)),
+    sprintf("g <- as.character(df[[%s]]); y <- as.numeric(df[[%s]])", qstr(g_col), qstr(y_col)),
+    sprintf("x_a <- y[!is.na(g) & g == %s & is.finite(y)]", qstr(group_a)),
+    sprintf("x_b <- y[!is.na(g) & g == %s & is.finite(y)]", qstr(group_b)),
     sprintf("t.test(x_a, x_b, var.equal = %s, alternative = %s, conf.level = %.4f)",
-            if (var_equal) "TRUE" else "FALSE", deparse(alternative), 1 - alpha),
+            if (var_equal) "TRUE" else "FALSE", qstr(alternative), 1 - alpha),
     sep = "\n"
   )
 
@@ -250,25 +328,28 @@ run_wilcoxon <- function(df, params) {
   alternative <- if (!is.null(params$alternative)) as.character(params$alternative) else "two.sided"
   alpha <- if (!is.null(params$alpha)) as.numeric(params$alpha) else 0.05
 
+  if (!(g_col %in% names(df))) stop(sprintf("Grouping column '%s' not found in dataset.", g_col))
+  if (group_a == group_b) stop("Group A and Group B must be distinct levels.")
+
   y <- get_numeric_col(df, y_col)
   g <- as.character(df[[g_col]])
-  xa <- y[g == group_a & is.finite(y)]
-  xb <- y[g == group_b & is.finite(y)]
-  if (length(xa) < 2 || length(xb) < 2) {
+  xa <- y[!is.na(g) & g == group_a & is.finite(y)]
+  xb <- y[!is.na(g) & g == group_b & is.finite(y)]
+  if (length(xa) < 2L || length(xb) < 2L) {
     stop("Each selected group must contain at least 2 valid numeric observations.")
   }
 
   wt <- stats::wilcox.test(xa, xb, alternative = alternative, conf.int = TRUE, conf.level = 1 - alpha)
   w_stat <- unname(wt$statistic)
   n1 <- as.numeric(length(xa)); n2 <- as.numeric(length(xb))
-  # Rank-biserial correlation
   rank_biserial <- (2 * w_stat) / (n1 * n2) - 1
 
   r_script <- paste(
     "# Wilcoxon Rank-Sum (Mann-Whitney U) Test",
-    sprintf("x_a <- na.omit(as.numeric(df[[%s]][df[[%s]] == %s]))", deparse(y_col), deparse(g_col), deparse(group_a)),
-    sprintf("x_b <- na.omit(as.numeric(df[[%s]][df[[%s]] == %s]))", deparse(y_col), deparse(g_col), deparse(group_b)),
-    sprintf("wilcox.test(x_a, x_b, alternative = %s, conf.int = TRUE, conf.level = %.4f)", deparse(alternative), 1 - alpha),
+    sprintf("g <- as.character(df[[%s]]); y <- as.numeric(df[[%s]])", qstr(g_col), qstr(y_col)),
+    sprintf("x_a <- y[!is.na(g) & g == %s & is.finite(y)]", qstr(group_a)),
+    sprintf("x_b <- y[!is.na(g) & g == %s & is.finite(y)]", qstr(group_b)),
+    sprintf("wilcox.test(x_a, x_b, alternative = %s, conf.int = TRUE, conf.level = %.4f)", qstr(alternative), 1 - alpha),
     sep = "\n"
   )
 
@@ -303,12 +384,13 @@ run_anova <- function(df, params) {
   g_col <- as.character(params$groupCol)
   alpha <- if (!is.null(params$alpha)) as.numeric(params$alpha) else 0.05
 
+  if (!(g_col %in% names(df))) stop(sprintf("Grouping column '%s' not found in dataset.", g_col))
   y <- get_numeric_col(df, y_col)
   g <- as.factor(df[[g_col]])
   keep <- is.finite(y) & !is.na(g) & nzchar(as.character(g))
   sub_df <- data.frame(y = y[keep], g = droplevels(g[keep]))
   lvls <- levels(sub_df$g)
-  if (length(lvls) < 2) stop("Grouping column must have at least 2 distinct non-empty levels.")
+  if (length(lvls) < 2L) stop("Grouping column must have at least 2 distinct non-empty levels.")
 
   fit <- stats::aov(y ~ g, data = sub_df)
   sm <- summary(fit)[[1]]
@@ -322,8 +404,8 @@ run_anova <- function(df, params) {
   f_val <- sm$`F value`[1]
   p_val <- sm$`Pr(>F)`[1]
 
-  eta_sq <- ss_between / ss_total
-  omega_sq <- max(0, (ss_between - df_between * ms_within) / (ss_total + ms_within))
+  eta_sq <- if (ss_total > 0) ss_between / ss_total else NA_real_
+  omega_sq <- if ((ss_total + ms_within) > 0) max(0, (ss_between - df_between * ms_within) / (ss_total + ms_within)) else NA_real_
 
   bartlett <- tryCatch({
     bt_res <- stats::bartlett.test(y ~ g, data = sub_df)
@@ -344,7 +426,7 @@ run_anova <- function(df, params) {
   group_stats <- lapply(lvls, function(lv) {
     vals <- sub_df$y[sub_df$g == lv]
     bp <- boxplot_summary(vals)
-    t_crit <- if (length(vals) > 1) stats::qt(1 - alpha / 2, df = length(vals) - 1) else NA_real_
+    t_crit <- if (length(vals) > 1L) stats::qt(1 - alpha / 2, df = length(vals) - 1) else NA_real_
     list(
       name = lv,
       n = bp$n,
@@ -359,7 +441,7 @@ run_anova <- function(df, params) {
 
   r_script <- paste(
     "# One-Way ANOVA & Tukey HSD Post-Hoc Test",
-    sprintf("sub_df <- na.omit(data.frame(y = as.numeric(df[[%s]]), g = as.factor(df[[%s]])))", deparse(y_col), deparse(g_col)),
+    sprintf("sub_df <- na.omit(data.frame(y = as.numeric(df[[%s]]), g = as.factor(df[[%s]])))", qstr(y_col), qstr(g_col)),
     "fit <- aov(y ~ g, data = sub_df)",
     "summary(fit)",
     sprintf("TukeyHSD(fit, conf.level = %.4f)", 1 - alpha),
@@ -395,11 +477,14 @@ run_chisq <- function(df, params) {
   col_col <- as.character(params$colCol)
   correct <- if (!is.null(params$correct)) isTRUE(params$correct) else TRUE
 
+  if (!(row_col %in% names(df))) stop(sprintf("Column '%s' not found in dataset.", row_col))
+  if (!(col_col %in% names(df))) stop(sprintf("Column '%s' not found in dataset.", col_col))
+
   r_vals <- as.character(df[[row_col]])
   c_vals <- as.character(df[[col_col]])
   keep <- !is.na(r_vals) & !is.na(c_vals) & nzchar(r_vals) & nzchar(c_vals)
   tbl <- table(r_vals[keep], c_vals[keep])
-  if (nrow(tbl) < 2 || ncol(tbl) < 2) {
+  if (nrow(tbl) < 2L || ncol(tbl) < 2L) {
     stop("Both categorical variables must have at least 2 distinct categories.")
   }
 
@@ -410,7 +495,7 @@ run_chisq <- function(df, params) {
 
   r_script <- paste(
     "# Pearson's Chi-Square Test of Independence",
-    sprintf("tbl <- table(df[[%s]], df[[%s]])", deparse(row_col), deparse(col_col)),
+    sprintf("tbl <- table(df[[%s]], df[[%s]])", qstr(row_col), qstr(col_col)),
     sprintf("res <- chisq.test(tbl, correct = %s)", if (correct) "TRUE" else "FALSE"),
     "res",
     "res$expected",
@@ -439,31 +524,31 @@ run_chisq <- function(df, params) {
 }
 
 # ==============================================================================
-# 6. NORMALITY & Q-Q DIAGNOSTIC SUITE
+# 6. NORMALITY & Q-Q DIAGNOSTIC SUITE (Shapiro-Wilk + Anderson-Darling)
 # ==============================================================================
 run_normality <- function(df, params) {
   col <- as.character(params$column)
   x <- get_numeric_col(df, col)
   x <- x[is.finite(x)]
   n <- length(x)
-  if (n < 5) stop("At least 5 valid numeric observations are required.")
+  if (n < 5L) stop("At least 5 valid numeric observations are required.")
 
   m <- mean(x)
   s <- stats::sd(x)
   if (s == 0) stop("Column has zero variance.")
 
   # Shapiro-Wilk
-  if (n <= 5000) {
+  if (n <= 5000L) {
     sw <- stats::shapiro.test(x)
     sw_note <- NULL
   } else {
     set.seed(42)
-    sw <- stats::shapiro.test(sample(x, 5000))
+    sw <- stats::shapiro.test(sample(x, 5000L))
     sw_note <- "Evaluated on deterministic 5,000-row sample (R shapiro.test ceiling)"
   }
 
-  # Kolmogorov-Smirnov (standardized)
-  ks <- stats::ks.test(unique(x), "pnorm", mean = m, sd = s)
+  # Anderson-Darling composite normality test (Stephens 1986, valid with estimated mu, sigma)
+  ad <- anderson_darling_norm(x)
 
   # Q-Q coordinates with 95% normal confidence envelope
   qq <- stats::qqnorm(x, plot.it = FALSE)
@@ -489,9 +574,11 @@ run_normality <- function(df, params) {
 
   r_script <- paste(
     sprintf("# Normality & Q-Q Diagnostics for '%s'", col),
-    sprintf("x <- na.omit(as.numeric(df[[%s]]))", deparse(col)),
-    if (n <= 5000) "shapiro.test(x)" else "set.seed(42); shapiro.test(sample(x, 5000))",
-    "ks.test(unique(x), 'pnorm', mean = mean(x), sd = sd(x))",
+    sprintf("x <- na.omit(as.numeric(df[[%s]]))", qstr(col)),
+    if (n <= 5000L) "shapiro.test(x)" else "set.seed(42); shapiro.test(sample(x, 5000))",
+    "# Anderson-Darling composite normality statistic (Stephens 1986)",
+    "z <- (sort(x) - mean(x)) / sd(x)",
+    "n <- length(z); A2 <- -n - mean((2 * seq_len(n) - 1) * (pnorm(z, log.p = TRUE) + pnorm(-rev(z), log.p = TRUE)))",
     "qqnorm(x); qqline(x, col = 'tomato', lwd = 2)",
     sep = "\n"
   )
@@ -506,7 +593,7 @@ run_normality <- function(df, params) {
       skewness = mom$skewness,
       kurtosis = mom$kurtosis,
       shapiro = list(statistic = unname(sw$statistic), pValue = sw$p.value, note = sw_note),
-      ks = list(statistic = unname(ks$statistic), pValue = ks$p.value),
+      andersonDarling = ad,
       qq = list(
         theoretical = statlab_as_array(as.numeric(theo[idx])),
         sample = statlab_as_array(as.numeric(samp[idx])),
@@ -530,7 +617,10 @@ run_normality <- function(df, params) {
 run_correlation <- function(df, params) {
   cols <- unlist(params$columns)
   method <- if (!is.null(params$method)) as.character(params$method) else "pearson"
-  if (length(cols) < 2) stop("Select at least 2 numeric columns for correlation analysis.")
+  if (!(method %in% c("pearson", "spearman", "kendall"))) {
+    stop(sprintf("Invalid correlation method '%s'.", method))
+  }
+  if (length(cols) < 2L) stop("Select at least 2 numeric columns for correlation analysis.")
 
   mat <- do.call(cbind, lapply(cols, function(c) get_numeric_col(df, c)))
   colnames(mat) <- cols
@@ -546,7 +636,7 @@ run_correlation <- function(df, params) {
       n_mat[i, j] <- sum(ok)
       if (i == j) {
         p_mat[i, j] <- 0
-      } else if (i < j && sum(ok) >= 3) {
+      } else if (i < j && sum(ok) >= 3L) {
         ct <- tryCatch(stats::cor.test(mat[ok, i], mat[ok, j], method = method), error = function(e) NULL)
         pv <- if (!is.null(ct)) ct$p.value else NA_real_
         p_mat[i, j] <- pv
@@ -560,9 +650,9 @@ run_correlation <- function(df, params) {
 
   r_script <- paste(
     sprintf("# %s Correlation Matrix with Exact Pairwise p-values", tools::toTitleCase(method)),
-    sprintf("cols <- c(%s)", paste(vapply(cols, deparse, character(1)), collapse = ", ")),
+    sprintf("cols <- c(%s)", paste(vapply(cols, qstr, character(1)), collapse = ", ")),
     "mat <- as.matrix(df[, cols, drop = FALSE])",
-    sprintf("cor(mat, use = 'pairwise.complete.obs', method = %s)", deparse(method)),
+    sprintf("cor(mat, use = 'pairwise.complete.obs', method = %s)", qstr(method)),
     sep = "\n"
   )
 
@@ -585,17 +675,30 @@ run_lm <- function(df, params) {
   y_col <- as.character(params$responseCol)
   x_cols <- unlist(params$predictorCols)
   alpha <- if (!is.null(params$alpha)) as.numeric(params$alpha) else 0.05
-  if (length(x_cols) < 1) stop("Select at least 1 predictor column.")
+  if (length(x_cols) < 1L) stop("Select at least 1 predictor column.")
 
   needed <- unique(c(y_col, x_cols))
+  missing_cols <- setdiff(needed, names(df))
+  if (length(missing_cols) > 0L) {
+    stop(sprintf("Columns not found in dataset: %s", paste(missing_cols, collapse = ", ")))
+  }
+
   sub_df <- df[, needed, drop = FALSE]
   sub_df[[y_col]] <- get_numeric_col(sub_df, y_col)
   for (xc in x_cols) {
     if (is.character(sub_df[[xc]])) sub_df[[xc]] <- as.factor(sub_df[[xc]])
   }
   sub_df <- stats::na.omit(sub_df)
+  for (xc in x_cols) {
+    if (is.factor(sub_df[[xc]])) {
+      sub_df[[xc]] <- droplevels(sub_df[[xc]])
+      if (nlevels(sub_df[[xc]]) < 2L) {
+        stop(sprintf("Categorical predictor '%s' has fewer than 2 levels after removing missing rows.", xc))
+      }
+    }
+  }
   n_obs <- nrow(sub_df)
-  if (n_obs < length(x_cols) + 3) stop("Not enough complete observations to fit linear model.")
+  if (n_obs < length(x_cols) + 3L) stop("Not enough complete observations to fit linear model.")
 
   rhs <- paste(vapply(x_cols, bt, character(1)), collapse = " + ")
   fml_str <- paste0(bt(y_col), " ~ ", rhs)
@@ -607,7 +710,7 @@ run_lm <- function(df, params) {
   # Compute exact VIF for numeric predictors when >= 2 numeric predictors exist
   num_preds <- x_cols[vapply(x_cols, function(c) is.numeric(sub_df[[c]]), logical(1))]
   vif_map <- list()
-  if (length(num_preds) >= 2) {
+  if (length(num_preds) >= 2L) {
     for (p in num_preds) {
       others <- setdiff(num_preds, p)
       f_vif <- stats::as.formula(paste0(bt(p), " ~ ", paste(vapply(others, bt, character(1)), collapse = " + ")))
@@ -620,14 +723,15 @@ run_lm <- function(df, params) {
   coef_rows <- lapply(seq_len(nrow(coef_mat)), function(i) {
     tn <- term_names[i]
     clean_tn <- gsub("^`|`$", "", tn)
+    ci_row <- if (tn %in% rownames(ci)) ci[tn, ] else c(NA_real_, NA_real_)
     list(
       term = clean_tn,
       estimate = unname(coef_mat[i, "Estimate"]),
       stdError = unname(coef_mat[i, "Std. Error"]),
       tValue = unname(coef_mat[i, "t value"]),
       pValue = unname(coef_mat[i, "Pr(>|t|)"]),
-      ciLower = unname(ci[i, 1]),
-      ciUpper = unname(ci[i, 2]),
+      ciLower = unname(ci_row[1]),
+      ciUpper = unname(ci_row[2]),
       vif = if (!is.null(vif_map[[clean_tn]])) vif_map[[clean_tn]] else NULL
     )
   })
@@ -643,7 +747,6 @@ run_lm <- function(df, params) {
   cooks_d <- as.numeric(stats::cooks.distance(fit))
   actual_vals <- as.numeric(sub_df[[y_col]])
 
-  # Downsample diagnostic plots cleanly for > 10,000 rows while computing exact model on 100% rows
   idx <- sample_indices(n_obs, 8000L)
   f_sub <- fitted_vals[idx]
   r_sub <- resid_vals[idx]
@@ -651,23 +754,34 @@ run_lm <- function(df, params) {
   sr_sub <- std_resid[idx]
   sr_finite <- sr_sub[is.finite(sr_sub)]
 
-  # LOWESS trend on Residuals vs Fitted
-  lw_rvf <- stats::lowess(f_sub, r_sub, f = 0.5)
-  lw_idx <- sample_indices(length(lw_rvf$x), 120L)
+  safe_lowess <- function(xv, yv) {
+    ok <- is.finite(xv) & is.finite(yv)
+    if (sum(ok) < 3L || length(unique(xv[ok])) < 2L) {
+      return(list(x = statlab_as_array(numeric(0)), y = statlab_as_array(numeric(0))))
+    }
+    lw <- stats::lowess(xv[ok], yv[ok], f = 0.5)
+    li <- sample_indices(length(lw$x), 120L)
+    list(x = statlab_as_array(as.numeric(lw$x[li])), y = statlab_as_array(as.numeric(lw$y[li])))
+  }
 
-  # Scale-Location sqrt(|std_resid|)
-  ok_sl <- is.finite(sr_sub)
+  lw_rvf <- safe_lowess(f_sub, r_sub)
+
+  ok_sl <- is.finite(sr_sub) & is.finite(f_sub)
   sqrt_sr <- sqrt(abs(sr_sub[ok_sl]))
   f_sl <- f_sub[ok_sl]
-  lw_sl <- stats::lowess(f_sl, sqrt_sr, f = 0.5)
-  lw_sl_idx <- sample_indices(length(lw_sl$x), 120L)
+  lw_sl <- safe_lowess(f_sl, sqrt_sr)
 
-  # Q-Q of standardized residuals
-  qq_sr <- stats::qqnorm(sr_finite, plot.it = FALSE)
-  ord_qq <- order(qq_sr$x)
-  qq_idx <- sample_indices(length(ord_qq), 3000L)
+  if (length(sr_finite) >= 3L) {
+    qq_sr <- stats::qqnorm(sr_finite, plot.it = FALSE)
+    ord_qq <- order(qq_sr$x)
+    qq_idx <- sample_indices(length(ord_qq), 3000L)
+    qq_theo <- as.numeric(qq_sr$x[ord_qq][qq_idx])
+    qq_samp <- as.numeric(qq_sr$y[ord_qq][qq_idx])
+  } else {
+    qq_theo <- numeric(0)
+    qq_samp <- numeric(0)
+  }
 
-  # Top 15 influential observations by Cook's D
   cooks_clean <- ifelse(is.finite(cooks_d), cooks_d, 0)
   top_k <- min(15L, n_obs)
   top_ord <- order(cooks_clean, decreasing = TRUE)[seq_len(top_k)]
@@ -710,18 +824,18 @@ run_lm <- function(df, params) {
         residualsVsFitted = list(
           fitted = statlab_as_array(f_sub),
           residuals = statlab_as_array(r_sub),
-          lowessX = statlab_as_array(as.numeric(lw_rvf$x[lw_idx])),
-          lowessY = statlab_as_array(as.numeric(lw_rvf$y[lw_idx]))
+          lowessX = lw_rvf$x,
+          lowessY = lw_rvf$y
         ),
         qqResiduals = list(
-          theoretical = statlab_as_array(as.numeric(qq_sr$x[ord_qq][qq_idx])),
-          sample = statlab_as_array(as.numeric(qq_sr$y[ord_qq][qq_idx]))
+          theoretical = statlab_as_array(qq_theo),
+          sample = statlab_as_array(qq_samp)
         ),
         scaleLocation = list(
           fitted = statlab_as_array(f_sl),
           sqrtStdResid = statlab_as_array(sqrt_sr),
-          lowessX = statlab_as_array(as.numeric(lw_sl$x[lw_sl_idx])),
-          lowessY = statlab_as_array(as.numeric(lw_sl$y[lw_sl_idx]))
+          lowessX = lw_sl$x,
+          lowessY = lw_sl$y
         ),
         cooksThreshold = 4 / n_obs,
         topCooks = statlab_as_array(top_cooks)
@@ -738,15 +852,20 @@ run_glm_logistic <- function(df, params) {
   x_cols <- unlist(params$predictorCols)
   threshold <- if (!is.null(params$threshold)) as.numeric(params$threshold) else 0.5
   alpha <- if (!is.null(params$alpha)) as.numeric(params$alpha) else 0.05
-  if (length(x_cols) < 1) stop("Select at least 1 predictor column.")
+  if (length(x_cols) < 1L) stop("Select at least 1 predictor column.")
 
   needed <- unique(c(y_col, x_cols))
+  missing_cols <- setdiff(needed, names(df))
+  if (length(missing_cols) > 0L) {
+    stop(sprintf("Columns not found in dataset: %s", paste(missing_cols, collapse = ", ")))
+  }
+
   sub_df <- df[, needed, drop = FALSE]
   sub_df <- stats::na.omit(sub_df)
 
   y_raw <- sub_df[[y_col]]
   uniq_y <- sort(unique(as.character(y_raw)))
-  if (length(uniq_y) != 2) {
+  if (length(uniq_y) != 2L) {
     stop(sprintf("Logistic regression requires a binary response with exactly 2 unique values (found %d).", length(uniq_y)))
   }
   pos_class <- uniq_y[2]
@@ -754,7 +873,12 @@ run_glm_logistic <- function(df, params) {
   sub_df[[y_col]] <- as.integer(as.character(y_raw) == pos_class)
 
   for (xc in x_cols) {
-    if (is.character(sub_df[[xc]])) sub_df[[xc]] <- as.factor(sub_df[[xc]])
+    if (is.character(sub_df[[xc]])) {
+      sub_df[[xc]] <- droplevels(as.factor(sub_df[[xc]]))
+      if (nlevels(sub_df[[xc]]) < 2L) {
+        stop(sprintf("Categorical predictor '%s' has fewer than 2 levels after removing missing rows.", xc))
+      }
+    }
   }
 
   rhs <- paste(vapply(x_cols, bt, character(1)), collapse = " + ")
@@ -791,14 +915,13 @@ run_glm_logistic <- function(df, params) {
   n_obs <- length(y_true)
 
   accuracy <- (tp + tn) / n_obs
-  sensitivity <- if ((tp + fn) > 0) tp / (tp + fn) else NA_real_
-  specificity <- if ((tn + fp) > 0) tn / (tn + fp) else NA_real_
-  precision <- if ((tp + fp) > 0) tp / (tp + fp) else NA_real_
+  sensitivity <- if ((tp + fn) > 0L) tp / (tp + fn) else NA_real_
+  specificity <- if ((tn + fp) > 0L) tn / (tn + fp) else NA_real_
+  precision <- if ((tp + fp) > 0L) tp / (tp + fp) else NA_real_
   f1 <- if (!is.na(precision) && !is.na(sensitivity) && (precision + sensitivity) > 0) {
     2 * precision * sensitivity / (precision + sensitivity)
   } else NA_real_
 
-  # Exact ROC curve and trapezoidal AUC
   ord <- order(probs, decreasing = TRUE)
   y_ord <- y_true[ord]
   n_pos <- sum(y_ord == 1L)
@@ -811,8 +934,9 @@ run_glm_logistic <- function(df, params) {
 
   r_script <- paste(
     "# Binary Logistic Regression (GLM Binomial)",
-    sprintf("df[[%s]] <- as.integer(as.character(df[[%s]]) == %s)", deparse(y_col), deparse(y_col), deparse(pos_class)),
-    sprintf("fit <- glm(%s, data = df, family = binomial(link = 'logit'))", fml_str),
+    "model_df <- df",
+    sprintf("model_df[[%s]] <- as.integer(as.character(model_df[[%s]]) == %s)", qstr(y_col), qstr(y_col), qstr(pos_class)),
+    sprintf("fit <- glm(%s, data = model_df, family = binomial(link = 'logit'))", fml_str),
     "summary(fit)",
     "exp(coef(fit)) # Odds Ratios",
     sprintf("table(Predicted = fitted(fit) >= %.2f, Actual = fit$y)", threshold),
@@ -829,7 +953,7 @@ run_glm_logistic <- function(df, params) {
       aic = fit$aic,
       nullDeviance = fit$null.deviance,
       residualDeviance = fit$deviance,
-      mcfaddenR2 = 1 - (fit$deviance / fit$null.deviance),
+      mcfaddenR2 = if (fit$null.deviance > 0) 1 - (fit$deviance / fit$null.deviance) else NA_real_,
       threshold = threshold,
       auc = auc,
       accuracy = accuracy,
@@ -854,19 +978,28 @@ run_pca <- function(df, params) {
   cols <- unlist(params$columns)
   group_col <- if (!is.null(params$groupCol) && nzchar(as.character(params$groupCol))) as.character(params$groupCol) else NULL
   scale_vars <- if (!is.null(params$scale)) isTRUE(params$scale) else TRUE
-  if (length(cols) < 2) stop("Select at least 2 numeric variables for PCA.")
+  if (length(cols) < 2L) stop("Select at least 2 numeric variables for PCA.")
 
   mat <- do.call(cbind, lapply(cols, function(c) get_numeric_col(df, c)))
   colnames(mat) <- cols
   ok <- apply(mat, 1, function(r) all(is.finite(r)))
   mat <- mat[ok, , drop = FALSE]
-  if (nrow(mat) < 3) stop("At least 3 complete rows are required for PCA.")
+  if (nrow(mat) < 3L) stop("At least 3 complete rows are required for PCA.")
+
+  if (scale_vars) {
+    sds <- apply(mat, 2, stats::sd)
+    const_cols <- cols[!is.finite(sds) | sds == 0]
+    if (length(const_cols) > 0L) {
+      stop(sprintf("Cannot standardize constant/zero-variance column(s) in PCA: %s", paste(const_cols, collapse = ", ")))
+    }
+  }
 
   groups <- if (!is.null(group_col) && group_col %in% names(df)) as.character(df[[group_col]][ok]) else NULL
 
   pca <- stats::prcomp(mat, center = TRUE, scale. = scale_vars)
   eig <- pca$sdev^2
-  prop_var <- eig / sum(eig)
+  tot_eig <- sum(eig)
+  prop_var <- if (tot_eig > 0) eig / tot_eig else rep(0, length(eig))
   cum_var <- cumsum(prop_var)
 
   comp_names <- colnames(pca$rotation)
@@ -895,7 +1028,7 @@ run_pca <- function(df, params) {
 
   r_script <- paste(
     "# Principal Component Analysis (PCA)",
-    sprintf("cols <- c(%s)", paste(vapply(cols, deparse, character(1)), collapse = ", ")),
+    sprintf("cols <- c(%s)", paste(vapply(cols, qstr, character(1)), collapse = ", ")),
     "mat <- na.omit(df[, cols, drop = FALSE])",
     sprintf("pca <- prcomp(mat, center = TRUE, scale. = %s)", if (scale_vars) "TRUE" else "FALSE"),
     "summary(pca)",
@@ -970,7 +1103,7 @@ response <- tryCatch({
   req <- statlab_from_json(req_txt)
 
   analysis <- as.character(req$analysis)
-  file_path <- as.character(req$filePath)
+  file_path <- if (!is.null(req$filePath)) as.character(req$filePath) else ""
   params <- if (!is.null(req$params)) req$params else list()
 
   df <- if (nzchar(file_path) && file.exists(file_path)) load_dataset(file_path) else data.frame()
@@ -1019,4 +1152,8 @@ response <- tryCatch({
   )
 })
 
-writeLines(statlab_to_json(response), con = res_path, useBytes = TRUE)
+# Write strictly UTF-8 encoded JSON bytes regardless of host Windows/Unix locale
+out_json <- enc2utf8(statlab_to_json(response))
+out_con <- file(res_path, open = "wb")
+writeBin(charToRaw(out_json), out_con)
+close(out_con)

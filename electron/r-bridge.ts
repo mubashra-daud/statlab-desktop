@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import type { RAnalysisRequest, RAnalysisResponse, RStatus } from "../src/shared/types";
@@ -9,15 +8,51 @@ interface SavedConfig {
   customRPath?: string | null;
 }
 
+const MAX_CONCURRENT_JOBS = 2;
+
+export function isValidRscriptExecutable(candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed || trimmed.includes("\0")) return false;
+  const base = path.basename(trimmed);
+  if (!/^rscript(\.exe)?$/i.test(base)) return false;
+
+  const isBareCommand = !trimmed.includes(path.sep) && !trimmed.includes("/");
+  if (isBareCommand) return true;
+
+  try {
+    const resolved = path.resolve(trimmed);
+    const st = fs.statSync(resolved);
+    return st.isFile();
+  } catch {
+    return false;
+  }
+}
+
 export class RBridge {
   private customRPath: string | null = null;
   private configPath: string;
+  private tempDir: string;
   private engineScriptPath: string;
+  private cachedStatus: RStatus | null = null;
+  private activeJobs = 0;
 
   constructor(userDataDir: string, engineDir: string) {
     this.configPath = path.join(userDataDir, "statlab-config.json");
+    this.tempDir = path.join(userDataDir, "tmp");
     this.engineScriptPath = path.join(engineDir, "statlab_engine.R");
+    this.ensurePrivateTempDir();
     this.loadConfig();
+  }
+
+  private ensurePrivateTempDir(): void {
+    try {
+      fs.mkdirSync(this.tempDir, { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32") {
+        fs.chmodSync(this.tempDir, 0o700);
+      }
+    } catch {
+      // ignore if already restricted
+    }
   }
 
   private loadConfig(): void {
@@ -25,8 +60,8 @@ export class RBridge {
       if (fs.existsSync(this.configPath)) {
         const raw = fs.readFileSync(this.configPath, "utf-8");
         const parsed = JSON.parse(raw) as SavedConfig;
-        if (parsed.customRPath && fs.existsSync(parsed.customRPath)) {
-          this.customRPath = parsed.customRPath;
+        if (parsed.customRPath && isValidRscriptExecutable(parsed.customRPath)) {
+          this.customRPath = path.resolve(parsed.customRPath);
         }
       }
     } catch {
@@ -36,11 +71,11 @@ export class RBridge {
 
   private saveConfig(): void {
     try {
-      fs.mkdirSync(path.dirname(this.configPath), { recursive: true });
+      fs.mkdirSync(path.dirname(this.configPath), { recursive: true, mode: 0o700 });
       fs.writeFileSync(
         this.configPath,
         JSON.stringify({ customRPath: this.customRPath }, null, 2),
-        "utf-8"
+        { encoding: "utf-8", mode: 0o600 }
       );
     } catch {
       // ignore write error
@@ -48,25 +83,39 @@ export class RBridge {
   }
 
   public setCustomRPath(rscriptPath: string | null): void {
-    this.customRPath = rscriptPath && rscriptPath.trim() ? rscriptPath.trim() : null;
+    this.cachedStatus = null;
+    if (!rscriptPath || !rscriptPath.trim()) {
+      this.customRPath = null;
+      this.saveConfig();
+      return;
+    }
+    const trimmed = rscriptPath.trim();
+    if (!isValidRscriptExecutable(trimmed)) {
+      throw new Error(
+        "Invalid executable path: custom R runtime must point to an existing Rscript or Rscript.exe binary."
+      );
+    }
+    this.customRPath = path.resolve(trimmed);
     this.saveConfig();
   }
 
   private getCandidatePaths(): string[] {
     const candidates: string[] = [];
-    if (this.customRPath) {
+    if (this.customRPath && isValidRscriptExecutable(this.customRPath)) {
       candidates.push(this.customRPath);
     }
-    if (process.env.RSCRIPT_PATH) {
+    if (process.env.RSCRIPT_PATH && isValidRscriptExecutable(process.env.RSCRIPT_PATH)) {
       candidates.push(process.env.RSCRIPT_PATH);
     }
 
     if (process.platform === "win32") {
-      const roots = [
+      const roots: string[] = [
         path.join(process.env.ProgramFiles || "C:\\Program Files", "R"),
         path.join(process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "R"),
-        path.join(process.env.LOCALAPPDATA || "", "Programs", "R"),
       ];
+      if (process.env.LOCALAPPDATA) {
+        roots.push(path.join(process.env.LOCALAPPDATA, "Programs", "R"));
+      }
       for (const root of roots) {
         try {
           if (root && fs.existsSync(root)) {
@@ -102,8 +151,7 @@ export class RBridge {
 
   private probeExecutable(execPath: string): Promise<RStatus | null> {
     return new Promise((resolve) => {
-      const isBareCommand = !execPath.includes(path.sep) && !execPath.includes("/");
-      if (!isBareCommand && !fs.existsSync(execPath)) {
+      if (!isValidRscriptExecutable(execPath)) {
         resolve(null);
         return;
       }
@@ -163,15 +211,19 @@ export class RBridge {
     });
   }
 
-  public async detectR(): Promise<RStatus> {
+  public async detectR(forceRefresh = false): Promise<RStatus> {
+    if (!forceRefresh && this.cachedStatus?.available) {
+      return this.cachedStatus;
+    }
     const candidates = this.getCandidatePaths();
     for (const candidate of candidates) {
       const status = await this.probeExecutable(candidate);
       if (status) {
+        this.cachedStatus = status;
         return status;
       }
     }
-    return {
+    this.cachedStatus = {
       available: false,
       rscriptPath: this.customRPath,
       version: null,
@@ -179,11 +231,23 @@ export class RBridge {
       error:
         "Rscript runtime not found. Install R (CRAN) or point StatLab to your Rscript executable in Settings.",
     };
+    return this.cachedStatus;
   }
 
   public async runAnalysis(req: RAnalysisRequest): Promise<RAnalysisResponse> {
     const t0 = Date.now();
-    const status = await this.detectR();
+    if (this.activeJobs >= MAX_CONCURRENT_JOBS) {
+      return {
+        ok: false,
+        analysis: req.analysis,
+        durationMs: 0,
+        rVersion: this.cachedStatus?.version ?? null,
+        rScript: "",
+        error: "An R analysis is already running. Please wait for it to finish before launching another.",
+      };
+    }
+
+    const status = await this.detectR(false);
     if (!status.available || !status.rscriptPath) {
       return {
         ok: false,
@@ -208,12 +272,14 @@ export class RBridge {
       };
     }
 
+    this.ensurePrivateTempDir();
     const jobId = crypto.randomUUID();
-    const reqFile = path.join(os.tmpdir(), `statlab-req-${jobId}.json`);
-    const resFile = path.join(os.tmpdir(), `statlab-res-${jobId}.json`);
+    const reqFile = path.join(this.tempDir, `statlab-req-${jobId}.json`);
+    const resFile = path.join(this.tempDir, `statlab-res-${jobId}.json`);
 
+    this.activeJobs++;
     try {
-      fs.writeFileSync(reqFile, JSON.stringify(req), "utf-8");
+      fs.writeFileSync(reqFile, JSON.stringify(req), { encoding: "utf-8", mode: 0o600 });
 
       const execResult = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
         const proc = spawn(
@@ -286,6 +352,7 @@ export class RBridge {
         error: err instanceof Error ? err.message : String(err),
       };
     } finally {
+      this.activeJobs = Math.max(0, this.activeJobs - 1);
       try {
         if (fs.existsSync(reqFile)) fs.unlinkSync(reqFile);
       } catch {
