@@ -482,7 +482,7 @@ function TestResultsRenderer({
         </div>
 
         <EChartPanel
-          title={`Distribution & Kernel Density — ${data.column}`}
+          title={`Distribution & Kernel Density: ${data.column}`}
           subtitle={data.shapiro?.note ?? "Computed with R graphics::hist() and stats::density()"}
           badge={`R ${rVersion}`}
           option={histOpt}
@@ -717,7 +717,7 @@ function TestResultsRenderer({
         </div>
 
         <EChartPanel
-          title={`Group Distributions & Means — ${data.numericCol} ~ ${data.groupCol}`}
+          title={`Group Distributions & Means: ${data.numericCol} ~ ${data.groupCol}`}
           subtitle="R boxplot.stats() with diamond group mean markers"
           badge={`R ${rVersion}`}
           option={boxOpt}

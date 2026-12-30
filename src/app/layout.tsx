@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "StatLab R — Desktop Statistical Analysis & Visual Modeling",
+  title: "StatLab R - Desktop Statistical Analysis & Visual Modeling",
   description:
     "Comprehensive desktop statistical analysis and high-density visualization suite powered by 100% R backend processing precision.",
 };

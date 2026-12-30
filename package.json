@@ -2,7 +2,7 @@
   "name": "statlab-desktop",
   "version": "1.1.0",
   "license": "MIT",
-  "description": "Desktop Statistics Application — comprehensive statistical analysis and visualization software powered by 100% R backend processing precision, Next.js, Vite, and Electron.",
+  "description": "Desktop Statistics Application: comprehensive statistical analysis and visualization software powered by 100% R backend processing precision, Next.js, Vite, and Electron.",
   "repository": {
     "type": "git",
     "url": "https://github.com/mubashra-daud/statlab-desktop.git"
@@ -19,7 +19,10 @@
     "build": "npm run build:next && npm run build:electron",
     "start:electron": "cross-env NODE_ENV=production electron .",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
-    "package": "npm run build && npx --yes electron-builder"
+    "package": "npm run build && npx --yes electron-builder",
+    "package:win": "npm run build && npx --yes electron-builder --win nsis portable",
+    "package:win:installer": "npm run build && npx --yes electron-builder --win nsis",
+    "package:win:portable": "npm run build && npx --yes electron-builder --win portable"
   },
   "dependencies": {
     "echarts": "^6.1.0",
@@ -46,7 +49,8 @@
     "appId": "com.statlab.desktop",
     "productName": "StatLab R",
     "directories": {
-      "output": "release"
+      "output": "release",
+      "buildResources": "build"
     },
     "files": [
       "dist-electron/**/*",
@@ -57,15 +61,53 @@
       {
         "from": "r-engine",
         "to": "r-engine"
+      },
+      {
+        "from": "build",
+        "to": "build",
+        "filter": [
+          "icon.ico",
+          "icon.png"
+        ]
       }
     ],
     "win": {
-      "target": "nsis"
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "StatLab R",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "artifactName": "StatLab-R-Setup-${version}-x64.${ext}"
+    },
+    "portable": {
+      "artifactName": "StatLab-R-Portable-${version}-x64.${ext}"
     },
     "mac": {
+      "icon": "build/icon.png",
       "target": "dmg"
     },
     "linux": {
+      "icon": "build/icon.png",
       "target": "AppImage"
     }
   }

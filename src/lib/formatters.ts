@@ -39,7 +39,7 @@ export const SAMPLE_DATASETS: SampleDatasetInfo[] = [
 ];
 
 export function fmtNum(val: number | null | undefined, digits = 4): string {
-  if (val === null || val === undefined || !Number.isFinite(val)) return "—";
+  if (val === null || val === undefined || !Number.isFinite(val)) return "-";
   const abs = Math.abs(val);
   if (abs !== 0 && (abs < 0.0001 || abs >= 1e7)) {
     return val.toExponential(digits > 3 ? 3 : digits);
@@ -51,12 +51,12 @@ export function fmtNum(val: number | null | undefined, digits = 4): string {
 }
 
 export function fmtFixed(val: number | null | undefined, digits = 4): string {
-  if (val === null || val === undefined || !Number.isFinite(val)) return "—";
+  if (val === null || val === undefined || !Number.isFinite(val)) return "-";
   return val.toFixed(digits);
 }
 
 export function fmtPValue(p: number | null | undefined): string {
-  if (p === null || p === undefined || !Number.isFinite(p)) return "—";
+  if (p === null || p === undefined || !Number.isFinite(p)) return "-";
   if (p < 0.0001) return "< 0.0001";
   return p.toFixed(4);
 }

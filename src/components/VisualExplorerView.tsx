@@ -234,7 +234,7 @@ export function VisualExplorerView({
             <b>${colA}</b> × <b>${colB}</b><br/>
             r (${method}) = <b>${rText}</b><br/>
             p-value = <b>${fmtPValue(pv)}</b><br/>
-            n = ${n?.toLocaleString() ?? "—"}
+            n = ${n?.toLocaleString() ?? "-"}
           </div>`;
         },
       },
@@ -271,7 +271,7 @@ export function VisualExplorerView({
             fontSize: 10,
             formatter: (params: unknown) => {
               const p = params as { data: [number, number, number | "-"] };
-              return typeof p.data[2] === "number" ? p.data[2].toFixed(2) : "—";
+              return typeof p.data[2] === "number" ? p.data[2].toFixed(2) : "-";
             },
           },
           emphasis: {
@@ -476,7 +476,7 @@ export function VisualExplorerView({
               loadingPlot
                 ? "Streaming coordinates from dataset..."
                 : `Interactive ECharts Canvas (${plotData?.renderedRows.toLocaleString() ?? 0} points${
-                    plotData?.sampled ? " — stratified sample" : " — 100% lossless"
+                    plotData?.sampled ? " (stratified sample)" : " (100% lossless)"
                   })`
             }
             badge="LARGE CANVAS"

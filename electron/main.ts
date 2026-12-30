@@ -68,6 +68,19 @@ function resolveOutDir(): string {
   return path.resolve(path.join(app.getAppPath(), "out"));
 }
 
+function resolveIconPath(): string | undefined {
+  const candidates = app.isPackaged
+    ? [
+        path.join(process.resourcesPath, "build", "icon.ico"),
+        path.join(process.resourcesPath, "build", "icon.png"),
+      ]
+    : [
+        path.join(app.getAppPath(), "build", "icon.ico"),
+        path.join(app.getAppPath(), "build", "icon.png"),
+      ];
+  return candidates.find((p) => fs.existsSync(p));
+}
+
 function registerStaticProtocol(): void {
   const outDir = resolveOutDir();
   const outPrefix = outDir.endsWith(path.sep) ? outDir : `${outDir}${path.sep}`;
@@ -156,7 +169,8 @@ function createMainWindow(): void {
     height: 920,
     minWidth: 1120,
     minHeight: 720,
-    title: "StatLab R — Desktop Statistical Analysis & Visual Modeling",
+    title: "StatLab R - Desktop Statistical Analysis & Visual Modeling",
+    icon: resolveIconPath(),
     backgroundColor: "#070B12",
     autoHideMenuBar: true,
     webPreferences: {

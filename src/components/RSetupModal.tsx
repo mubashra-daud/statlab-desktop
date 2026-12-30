@@ -106,7 +106,7 @@ export function RSetupModal({
                 {rStatus?.available
                   ? "All statistical tests, linear/logistic models, PCA, and R console queries execute directly in R with full double-precision IEEE 754 accuracy."
                   : rStatus?.error ||
-                    "StatLab requires a local R installation to guarantee 100% R backend statistical precision. Zero extra CRAN packages are required — base R works out of the box."}
+                    "StatLab requires a local R installation to guarantee 100% R backend statistical precision. Zero extra CRAN packages are required; base R works out of the box."}
               </p>
               {rStatus?.available && (
                 <div className="pt-2 flex flex-wrap gap-2 text-[11px] font-mono">

@@ -179,7 +179,7 @@ export function DataModelingView({
 
               <div>
                 <label className="field-label">
-                  Predictors (X — {predictorCols.length} selected)
+                  Predictors (X: {predictorCols.length} selected)
                 </label>
                 <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
                   {allPredictorCols
@@ -338,7 +338,7 @@ export function DataModelingView({
             <p className="text-xs text-slate-400 max-w-lg mx-auto leading-relaxed">
               Fit Ordinary Least Squares regressions with 4-panel residual &amp; Cook&apos;s
               distance diagnostics, Binary Logistic GLMs with ROC/AUC evaluation, or
-              Principal Component Analysis — computed 100% natively in R.
+              Principal Component Analysis, computed 100% natively in R.
             </p>
           </div>
         ) : !result.ok || !result.data ? (
@@ -546,7 +546,7 @@ function ModelResultsRenderer({
         <div className="panel overflow-hidden">
           <div className="panel-header">
             <span className="text-xs font-semibold text-slate-100">
-              OLS Parameter Estimates — <code className="text-sky-300">{data.formula}</code>
+              OLS Parameter Estimates: <code className="text-sky-300">{data.formula}</code>
             </span>
             <span className="text-[10px] font-mono text-emerald-300">R {rVersion}</span>
           </div>
@@ -594,7 +594,7 @@ function ModelResultsRenderer({
                           {fmtFixed(c.vif, 2)}
                         </span>
                       ) : (
-                        "—"
+                        "-"
                       )}
                     </td>
                   </tr>

@@ -1,4 +1,4 @@
-# Sample Datasets — Provenance & Attribution
+# Sample Datasets: Provenance & Attribution
 
 The CSV files in `sample-data/` are publicly available scientific and statistical benchmark datasets included for local testing and demonstration of StatLab R.
 

@@ -1,4 +1,4 @@
-# StatLab R — Desktop Statistics Application
+# StatLab R: Desktop Statistics Application
 
 Comprehensive cross-platform desktop statistical analysis and interactive visualization software built with **Next.js**, **Vite**, **Electron**, and a **100% native R statistical backend**.
 
@@ -11,7 +11,7 @@ Comprehensive cross-platform desktop statistical analysis and interactive visual
   - `vite.config.electron.ts` compiles `electron/main.ts` and `electron/preload.ts` to `dist-electron/*.cjs`.
   - Context-isolated IPC bridge (`window.statlab`) with custom `app://` static protocol for production builds.
 - **100% Native R Statistical Engine (`r-engine/statlab_engine.R` + `r-engine/json_codec.R`)**:
-  - Zero external CRAN packages required — pure base-R `stats` & custom IEEE 754 JSON codec (automatically accelerated when `data.table` and `jsonlite` are installed).
+  - Zero external CRAN packages required: pure base-R `stats` & custom IEEE 754 JSON codec (automatically accelerated when `data.table` and `jsonlite` are installed).
   - Auto-discovers `Rscript` on Windows, macOS, and Linux, or allows selecting a custom `Rscript` binary in Settings.
   - Every test and model generates an audit-ready, exportable `.R` script.
 
@@ -48,6 +48,13 @@ npm run start:electron
 
 # Typecheck both Next.js renderer and Electron main/preload
 npm run typecheck
+
+# Build Windows .exe deliverables (NSIS installer + standalone portable .exe) into release/
+npm run package:win
+
+# Or build individually:
+npm run package:win:portable   # Single-file portable StatLab R .exe (no install required)
+npm run package:win:installer  # Standard Windows NSIS Setup .exe installer
 ```
 
 ## Installing R (if not yet installed)
