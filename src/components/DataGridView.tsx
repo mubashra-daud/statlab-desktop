@@ -256,7 +256,7 @@ export function DataGridView({
             <span className="text-xs text-slate-400 tabular-nums">
               Showing{" "}
               <span className="text-slate-200 font-medium">
-                {totalFiltered === 0 ? 0 : page * PAGE_SIZE + 1}–
+                {totalFiltered === 0 ? 0 : page * PAGE_SIZE + 1}-
                 {Math.min(totalFiltered, (page + 1) * PAGE_SIZE)}
               </span>{" "}
               of{" "}

@@ -5,7 +5,7 @@ Comprehensive cross-platform desktop statistical analysis and interactive visual
 ## Architecture
 
 - **Renderer UI (`Next.js 15` + React + Tailwind CSS + Apache ECharts)**:
-  - High-density Canvas plotting (`large: true`, progressive streaming, interactive zoom/pan, 2x PNG export) capable of rendering 50,000–100,000+ observations smoothly.
+  - High-density Canvas plotting (`large: true`, progressive streaming, interactive zoom/pan, 2x PNG export) capable of rendering 50,000 to 100,000+ observations smoothly.
   - Windowed data grid with live search, sorting, type profiling, and built-in benchmark datasets (including a 50,000-row Quantitative Market Telemetry dataset).
 - **Desktop Shell & Main/Preload Bundling (`Vite` + `Electron`)**:
   - `vite.config.electron.ts` compiles `electron/main.ts` and `electron/preload.ts` to `dist-electron/*.cjs`.
