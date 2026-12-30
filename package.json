@@ -1,0 +1,67 @@
+{
+  "name": "statlab-desktop",
+  "version": "1.0.0",
+  "description": "Desktop Statistics Application — comprehensive statistical analysis and visualization software powered by 100% R backend processing precision, Next.js, Vite, and Electron.",
+  "private": true,
+  "main": "dist-electron/main.cjs",
+  "scripts": {
+    "dev:next": "next dev -p 3456",
+    "dev:electron:build": "vite build --config vite.config.electron.ts --mode development",
+    "dev:electron:watch": "vite build --config vite.config.electron.ts --mode development --watch",
+    "dev": "concurrently -k \"npm run dev:next\" \"npm run dev:electron:watch\" \"wait-on http://localhost:3456 dist-electron/main.cjs dist-electron/preload.cjs && cross-env NODE_ENV=development electron .\"",
+    "build:next": "next build",
+    "build:electron": "vite build --config vite.config.electron.ts --mode production",
+    "build": "npm run build:next && npm run build:electron",
+    "start:electron": "cross-env NODE_ENV=production electron .",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "package": "npm run build && electron-builder"
+  },
+  "dependencies": {
+    "echarts": "^5.6.0",
+    "lucide-react": "^0.469.0",
+    "next": "^15.5.9",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "@types/react": "18.3.12",
+    "@types/react-dom": "18.3.1",
+    "autoprefixer": "^10.4.20",
+    "concurrently": "^9.1.2",
+    "cross-env": "^7.0.3",
+    "electron": "38.3.0",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.7",
+    "wait-on": "^8.0.2"
+  },
+  "build": {
+    "appId": "com.statlab.desktop",
+    "productName": "StatLab R",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist-electron/**/*",
+      "out/**/*",
+      "r-engine/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "r-engine",
+        "to": "r-engine"
+      }
+    ],
+    "win": {
+      "target": "nsis"
+    },
+    "mac": {
+      "target": "dmg"
+    },
+    "linux": {
+      "target": "AppImage"
+    }
+  }
+}
