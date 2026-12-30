@@ -1,0 +1,93 @@
+name: Build and Publish Windows EXE Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v1.1.0)"
+        required: true
+        default: "v1.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck and build Next.js + Electron
+        run: |
+          npm run typecheck
+          npm run build
+
+      - name: Package Windows Setup and Portable EXE files
+        run: npx --yes electron-builder --win nsis portable
+
+      - name: List generated EXE artifacts
+        shell: pwsh
+        run: Get-ChildItem release\*.exe | Select-Object Name, Length
+
+      - name: Publish GitHub Release with Windows EXE assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $setupExe = (Get-ChildItem "release\StatLab-R-Setup-*-x64.exe" | Select-Object -First 1).FullName
+          $portableExe = (Get-ChildItem "release\StatLab-R-Portable-*-x64.exe" | Select-Object -First 1).FullName
+
+          $notes = @"
+          ## StatLab R $tag (Windows x64)
+
+          Comprehensive desktop statistical analysis and high-density visualization software powered by 100% native R backend precision, Next.js 15, Vite 6, and Electron 38.
+
+          ### Windows Downloads
+          - **Setup Installer (.exe)**: Standard Windows installer with custom folder selection, Desktop and Start Menu shortcuts, and uninstaller.
+          - **Portable Standalone (.exe)**: Single-file portable Windows executable with no installation required.
+
+          ### Prerequisite for Statistical Computations
+          Install R if not already present (``winget install RProject.R``), then click **Auto-Detect R** inside the app. Zero extra CRAN packages are required.
+          "@
+          $notesFile = Join-Path $env:RUNNER_TEMP "release_notes.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+
+          # Remove any stale untagged draft with the same tag name before creating a clean published release
+          $drafts = gh api "repos/${{ github.repository }}/releases" --jq ".[] | select(.draft == true and .tag_name == \"$tag\") | .id"
+          foreach ($id in $drafts) {
+            if ($id) { gh api -X DELETE "repos/${{ github.repository }}/releases/$id" }
+          }
+
+          $exists = $false
+          try {
+            gh release view $tag | Out-Null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {}
+
+          if ($exists) {
+            gh release upload $tag `
+              "$setupExe#StatLab R Setup Installer (Windows x64 .exe)" `
+              "$portableExe#StatLab R Portable Standalone (Windows x64 .exe)" `
+              --clobber
+            gh release edit $tag --draft=false --title "StatLab R $tag (Windows x64)" --notes-file $notesFile
+          } else {
+            gh release create $tag `
+              "$setupExe#StatLab R Setup Installer (Windows x64 .exe)" `
+              "$portableExe#StatLab R Portable Standalone (Windows x64 .exe)" `
+              --title "StatLab R $tag (Windows x64)" `
+              --notes-file $notesFile
+          }

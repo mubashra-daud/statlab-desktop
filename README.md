@@ -2,6 +2,15 @@
 
 Comprehensive cross-platform desktop statistical analysis and interactive visualization software built with **Next.js**, **Vite**, **Electron**, and a **100% native R statistical backend**.
 
+## Download for Windows (.exe)
+
+Download the pre-built Windows x64 executables directly from [GitHub Releases](https://github.com/mubashra-daud/statlab-desktop/releases/latest):
+
+- **Windows Setup Installer (`StatLab-R-Setup-1.1.0-x64.exe`)**: Standard installer with custom install folder, Desktop/Start Menu shortcuts, and uninstaller.
+- **Windows Portable Executable (`StatLab-R-Portable-1.1.0-x64.exe`)**: Single-file standalone `.exe` that runs immediately with no installation required.
+
+> **Prerequisite for R backend calculations:** Install R (`winget install RProject.R`) if not already present, then click **Auto-Detect R** in the top-right status menu. Zero extra CRAN packages are required.
+
 ## Architecture
 
 - **Renderer UI (`Next.js 15` + React + Tailwind CSS + Apache ECharts)**:
