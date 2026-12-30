@@ -36,7 +36,7 @@ jobs:
           npm run build
 
       - name: Package Windows Setup and Portable EXE files
-        run: npx --yes electron-builder --win nsis portable
+        run: npx --yes electron-builder --win nsis portable --publish never
 
       - name: List generated EXE artifacts
         shell: pwsh
